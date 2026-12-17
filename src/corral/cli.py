@@ -391,6 +391,7 @@ def cmd_config(ctx: Ctx) -> int:
             "refresh_seconds": cfg.refresh_seconds,
             "agent_timeout_ms": cfg.agent_timeout_ms,
             "utility": asdict(cfg.utility),
+            "control_center": cfg.control_center.data(),
             "harnesses": {k: asdict(v) for k, v in cfg.harnesses.items()},
             "models": [asdict(m) for m in cfg.models],
             "hide_models": sorted(cfg.hide_models),
@@ -461,6 +462,7 @@ def cmd_fresh(ctx: Ctx) -> int:
     # No need_herdr: ops.fresh starts the server when it isn't running.
     res = ops.fresh(
         ctx.herdr,
+        ctx.cfg,
         confirm=_confirm(ctx),
         tui_command=_tui_command(ctx),
         dry_run=ctx.args.fresh_dry_run,
@@ -479,7 +481,8 @@ def cmd_fresh(ctx: Ctx) -> int:
         except OSError as e:
             ctx.report(f"FAILED to attach: {e}", error=True)
             return EXIT_FAILED
-    return EXIT_OK
+    # Reached only without attaching: a failed configured tab counts then (DEC-31).
+    return EXIT_FAILED if any(t.action == "failed" for t in res.tabs) else EXIT_OK
 
 
 # --- parser -----------------------------------------------------------------
@@ -517,7 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--fresh",
         action="store_true",
         help="start over: start herdr if needed, open a Control Center workspace running "
-        "corral, close every other workspace, attach",
+        "corral and the tabs the config lists, close every other workspace, attach",
     )
     p.add_argument(
         "-y",

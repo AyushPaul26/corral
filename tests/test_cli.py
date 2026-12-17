@@ -57,6 +57,26 @@ def test_config_init_and_show(run, tmp_path, capsys):
     assert list(shown).index("nested_folders") == list(shown).index("scan_depth") + 1
 
 
+def test_config_show_prints_the_control_center_tabs(run, tmp_path, capsys):
+    assert run("config", "show", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["control_center"] == {"tabs": []}
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(
+        '[[control_center.tabs]]\nname = "Logs"\ncommand = "x"\nfolder = "~/logs"\n'
+        '[[control_center.tabs]]\nagent = "opus"\n'
+    )
+    assert run("--config", str(cfg), "config", "show", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["control_center"] == {
+        "tabs": [
+            {"name": "Logs", "command": "x", "agent": "", "folder": "~/logs"},
+            {"name": "", "command": "", "agent": "opus", "folder": ""},
+        ]
+    }
+    cfg.write_text('[[control_center.tabs]]\ncommand = "x"\n')
+    assert run("--config", str(cfg), "config", "show", "--json") == cli.EXIT_USAGE
+    assert "control_center.tabs[0]: name is required" in capsys.readouterr().err
+
+
 def test_config_show_prints_the_utility_panes(run, tmp_path, capsys):
     assert run("config", "show") == 0
     u = json.loads(capsys.readouterr().out)["utility"]
@@ -318,7 +338,7 @@ def test_fresh_json_output(run, herdr, exec_calls, capsys):
     assert run("--fresh", "--json") == 0
     out = json.loads(capsys.readouterr().out)
     assert list(out) == [
-        "action", "started_server", "workspace", "tab", "running", "closed", "error"
+        "action", "started_server", "workspace", "tab", "tabs", "running", "closed", "error"
     ]  # fmt: skip
     assert out["action"] == "reset"
     assert [c["workspace"] for c in out["closed"]] == [old]
@@ -407,6 +427,49 @@ def test_fresh_does_not_attach_after_a_failed_close(
     assert run("--fresh") == cli.EXIT_FAILED
     assert exec_calls == []
     assert "FAILED to close" in capsys.readouterr().err
+
+
+@pytest.fixture
+def control_config(tmp_path) -> str:
+    """A config whose first Control Center tab can't be opened."""
+    f = tmp_path / "control.toml"
+    f.write_text(
+        '[[control_center.tabs]]\nname = "Gone"\nfolder = "~/gone"\n'
+        '[[control_center.tabs]]\nname = "Shell"\n'
+    )
+    return str(f)
+
+
+def test_fresh_json_reports_a_failed_tab_and_exits_1(
+    run, herdr, exec_calls, terminal, control_config, capsys
+):
+    old = working(herdr, status="idle")
+    assert run("--fresh", "--json", "--config", control_config) == cli.EXIT_FAILED
+    out = json.loads(capsys.readouterr().out)
+    assert (out["action"], out["error"]) == ("reset", "")
+    gone, shell = out["tabs"]
+    assert gone == {
+        "label": "Gone",
+        "action": "failed",
+        "agent": "",
+        "pane": "",
+        "error": "no such folder: ~/gone",
+    }
+    assert (shell["label"], shell["action"]) == ("Shell", "added")
+    assert old not in herdr.ws
+    assert exec_calls == []
+
+
+def test_fresh_attaches_after_a_failed_tab(
+    run, herdr, exec_calls, terminal, monkeypatch, control_config, capsys
+):
+    run("--fresh", "--config", control_config)
+    assert exec_calls == [("herdr", ["herdr"])]
+    assert "FAILED Gone" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "_on_terminal", lambda: False)
+    assert run("--fresh", "--config", control_config) == cli.EXIT_FAILED
+    assert len(exec_calls) == 1
 
 
 def test_fresh_dry_run_does_not_attach(run, herdr, exec_calls, terminal, capsys):
