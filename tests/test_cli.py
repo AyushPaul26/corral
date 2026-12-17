@@ -517,3 +517,105 @@ def test_help_mentions_fresh(run, capsys):
     assert e.value.code == 0
     out = capsys.readouterr().out
     assert all(flag in out for flag in ("--fresh", "--yes", "--dry-run"))
+
+
+@pytest.mark.parametrize(
+    ("value", "says"),
+    [
+        ('["shop/api"]', "favorites[0]: 'shop/api' is relative"),
+        ('["~/x", 3]', "favorites[1]: expected a path as text"),
+        ('""', "favorites: expected list"),
+    ],
+)
+def test_a_bad_favorites_entry_is_a_config_error(run, tmp_path, capsys, value, says):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f"favorites = {value}\n")
+    assert run("--config", str(cfg), "config", "show", "--json") == cli.EXIT_USAGE
+    assert says in capsys.readouterr().err
+
+
+def test_config_show_prints_favorites_as_written(run, tmp_path, capsys):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('favorites = ["~/b", "/nowhere/a", "~/b", "~nosuchuser/x"]\n')
+    assert run("--config", str(cfg), "config", "show", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["favorites"] == [
+        "~/b",
+        "/nowhere/a",
+        "~/b",
+        "~nosuchuser/x",
+    ]
+
+
+# --- favorites (DEC-32) --------------------------------------------------------
+
+
+def test_favorite_json_and_exit_codes(run, herdr, root, tmp_path, capsys):
+    herdr.unavailable = True  # favorites don't need herdr
+    cfg = tmp_path / "none.toml"
+    assert run("favorite", "shop/api", "courses", "--json") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["favorites"] == [str(root / "shop" / "api"), str(root / "courses")]
+    assert out["results"][0] == {
+        "target": "shop/api",
+        "project": "shop/api",
+        "path": str(root / "shop" / "api"),
+        "action": "added",
+        "error": "",
+    }
+    assert cfg.is_file()
+
+    assert run("favorite", "--remove", "courses", "nope", "--json") == cli.EXIT_FAILED
+    out = json.loads(capsys.readouterr().out)
+    assert out["favorites"] == [str(root / "shop" / "api")]
+    assert [(r["action"], bool(r["error"])) for r in out["results"]] == [
+        ("removed", False),
+        ("failed", True),
+    ]
+
+    assert run("favorite", "shop/api") == 0
+    assert "already a favorite" in capsys.readouterr().out
+    with pytest.raises(SystemExit):  # argparse: a target is required
+        run("favorite")
+
+
+def ls_lines(run, capsys, *flags) -> list[str]:
+    assert run("ls", *flags) == 0
+    return capsys.readouterr().out.splitlines()
+
+
+def test_ls_marks_favorites_without_moving_them(run, herdr, root, capsys):
+    herdr.unavailable = True
+    before = ls_lines(run, capsys)
+    assert not any("★" in line for line in before)
+    run("favorite", "shop/api", "Archive", "~")
+    capsys.readouterr()
+    after = ls_lines(run, capsys)
+    assert [line.split()[0] for line in after] == [line.split()[0] for line in before]
+    marked = [line.split()[:2] for line in after if "★" in line]
+    assert marked == [["~/", "★"], ["Archive/", "★"], ["api", "★"]]
+
+    assert run("ls", "--json") == 0
+    projects = json.loads(capsys.readouterr().out)["projects"]
+    assert [p["project"] for p in projects if p["favorite"]] == ["~", "Archive", "shop/api"]
+    assert not next(p for p in projects if p["project"] == "Archive/2024")["favorite"]
+
+    only = ls_lines(run, capsys, "--favorites")
+    assert [line.split()[0] for line in only] == ["~/", "Archive/", "api"]
+
+
+def test_ls_favorites_composes_with_open(run, herdr, root, capsys):
+    run("favorite", "shop/api", "courses")
+    run("up", str(root / "courses"), "--no-focus")
+    run("up", str(root / "shop"), "--no-focus")
+    capsys.readouterr()
+    assert run("ls", "--json", "--favorites", "--open") == 0
+    assert [p["project"] for p in json.loads(capsys.readouterr().out)["projects"]] == ["courses"]
+
+
+def test_the_help_covers_favorites(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["favorite", "--help"])
+    assert "--remove" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        cli.main(["ls", "--help"])
+    assert "--favorites" in capsys.readouterr().out

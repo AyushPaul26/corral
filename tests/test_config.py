@@ -613,12 +613,14 @@ def test_the_template_examples_load_when_uncommented():
     )
     assert cfg.harnesses["claude"].command == "claude update"
     assert cfg.model("gem").efforts == ("default",)
+    assert cfg.favorites == ("~/Code/shop/api", "~/notes")
 
 
 def test_the_readme_example_loads():
     readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
     cfg = config.from_dict(tomllib.loads(readme.split("```toml\n")[1].split("```")[0]))
     assert cfg.hide_models == {"5.6-sol"}
+    assert cfg.favorites == ("~/Code/shop/api", "~")
     assert cfg.utility == config.Utility()
     assert cfg.control_center.tabs == (
         config.ControlTab("Notes", command="nvim todo.md", folder="~/notes"),
