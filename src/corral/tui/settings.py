@@ -6,12 +6,11 @@ from __future__ import annotations
 import asyncio
 import re
 import shlex
-import shutil
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from rich.text import Text
+from rich.text import Text, TextType
 from textual import on, work
 from textual.app import ComposeResult, SuspendNotSupported
 from textual.binding import Binding
@@ -36,12 +35,15 @@ from textual.widgets.option_list import Option
 
 from corral import config, harnesses, labels, ops, projects, tools
 from corral.config import (
+    CORRAL_TAB,
     DEFAULT_PRUNE,
     PERCENT_MAX,
     PERCENT_MIN,
     PRESETS,
     Config,
     ConfigError,
+    ControlCenter,
+    ControlTab,
     HarnessSettings,
     ModelSpec,
     Pane,
@@ -63,6 +65,15 @@ CUSTOM_NOTE = (
     "This layout comes from the config file: change its shape there. Its commands, sizes "
     "and git-only switches can be edited here."
 )
+
+
+CONTROL_NOTE = (
+    "The tabs of Control Center, the workspace corral --fresh opens, in order. The list "
+    "applies to the next corral --fresh: saving it doesn't change a Control Center that is "
+    "already open."
+)
+# What a Control Center tab can run (DEC-31), as the editor's choices.
+RUNS = (("A command", "command"), ("An agent", "agent"), ("A plain shell", "shell"))
 
 
 def _split_list(text: str) -> list[str]:
@@ -90,16 +101,23 @@ def _seconds(ms: int) -> str:
     return str(int(s)) if s == int(s) else str(s)
 
 
-def command_status(cmd: str) -> Text:
-    """How a utility pane command will run: a plain shell, the program found
-    on PATH, or a shell because the program is missing."""
+def command_status(cmd: str, folder: Path | None = None, where: str = "below") -> Text:
+    """How a pane's command will run: a plain shell, the program found, a
+    shell because the program is missing, or as written when there's no
+    telling from here. `folder` is where the pane starts, None when that is
+    each project's; `where` says where the Install buttons are."""
     if not cmd.strip():
         return Text("plain shell", style="dim")
-    prog = tools.program(cmd)
-    if not prog:
+    try:
+        prog = tools.first_program(cmd)
+    except ValueError:
         return Text("✗ can't parse this command", style="red")
+    if not prog:
+        return Text("runs as written, in your shell", style="dim")
+    if folder is None and tools.is_relative(prog):
+        return Text(f"runs {prog} from the project's folder, if it's there", style="dim")
     tool = tools.known(prog)
-    found = shutil.which(prog)
+    found = tools.find_program(prog, folder)
     if found:
         return Text.assemble(
             (f"✓ {config.tilde(Path(found))}", "green"),
@@ -107,8 +125,18 @@ def command_status(cmd: str) -> Text:
         )
     return Text.assemble(
         (f"✗ {prog} is not installed -- a plain shell instead", "yellow"),
-        (" (install it below)", "yellow") if tool else "",
+        (f" (install it {where})", "yellow") if tool else "",
     )
+
+
+def command_name(cmd: str) -> str:
+    """A pane's command in a few characters: its program, or the command on
+    one line when it doesn't plainly start with one."""
+    try:
+        prog = tools.first_program(cmd)
+    except ValueError:
+        prog = ""
+    return prog or " ".join(cmd.split()) or "shell"
 
 
 # A border cell's character from the sides it joins: up, down, left, right.
@@ -159,7 +187,7 @@ def layout_diagram(panes: tuple[Pane, ...], w: int = 44, h: int = 10) -> str | N
     for p in panes:
         x0, y0, x1, y1 = rects[p.name]
         width, height = x1 - x0 - 1, y1 - y0 - 1
-        label = [p.name, tools.program(p.command) or "shell"][: 1 if height == 1 else 2]
+        label = [p.name, command_name(p.command)][: 1 if height == 1 else 2]
         top = y0 + 1 + (height - len(label)) // 2
         for k, text in enumerate(label):
             grid[top + k][x0 + 1 : x1] = text[:width].center(width)
@@ -190,8 +218,8 @@ class PathSuggester(Suggester):
         head, slash, prefix = value.rpartition("/")
         if not slash or not prefix:
             return None
-        base = Path(head or "/").expanduser()
-        if not base.is_dir():
+        base = config.expand_user(head or "/")
+        if base is None:
             return None
         try:
             names = sorted(
@@ -209,12 +237,17 @@ class PathSuggester(Suggester):
 
 
 class FolderTree(DirectoryTree):
+    def process_label(self, label: TextType) -> Text:
+        """Folder names as they are: a Tree parses a str as markup."""
+        return super().process_label(Text(label) if isinstance(label, str) else label)
+
     def filter_paths(self, paths):
         return [p for p in paths if p.is_dir() and not p.name.startswith(".")]
 
 
 class FolderPicker(ModalScreen[Path | None]):
-    """Browse for a folder. Returns the chosen path."""
+    """Browse for a folder. Returns the chosen path. A `start` that isn't
+    there starts at home."""
 
     DEFAULT_CSS = """
     FolderPicker #folder-dialog { height: 30; }
@@ -228,15 +261,17 @@ class FolderPicker(ModalScreen[Path | None]):
         Binding("backspace", "up", "Parent folder"),
     ]
 
-    def __init__(self, start: Path) -> None:
+    def __init__(
+        self, start: Path, title: str = "Choose the folder that holds your projects"
+    ) -> None:
         super().__init__()
-        start = start.expanduser()
-        self.start = start if start.is_dir() else Path.home()
+        self.title_text = title
+        self.start = ops.start_folder(str(start)) or Path.home()
         self.chosen = self.start
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog", id="folder-dialog"):
-            yield Label("Choose the folder that holds your projects", classes="title")
+            yield Label(self.title_text, classes="title")
             yield FolderTree(self.start)
             yield Static(id="folder-chosen")
             yield Label(
@@ -314,7 +349,7 @@ class ModelEditor(ModalScreen[ModelSpec | None]):
                 title = f"Customize {m.display} (replaces the built-in)"
             else:
                 title = "Edit model" if m else "Add a model"
-            yield Label(title, classes="title")
+            yield Label(Text(title), classes="title")
             with Horizontal(classes="row"):
                 yield Label("Key", classes="field")
                 yield Input(m.key if m else "", placeholder="opus", id="m-key")
@@ -325,7 +360,7 @@ class ModelEditor(ModalScreen[ModelSpec | None]):
             with Horizontal(classes="row"):
                 yield Label("Agent", classes="field")
                 yield Select(
-                    [(k, k) for k in self.kinds],
+                    [(Text(k), k) for k in self.kinds],
                     value=m.tool if m else ("claude" if "claude" in self.kinds else self.kinds[0]),
                     allow_blank=False,
                     id="m-tool",
@@ -417,9 +452,172 @@ class ModelEditor(ModalScreen[ModelSpec | None]):
         if spec:
             self.dismiss(spec)
         else:
-            self.notify(error, severity="error")
+            self.notify(error, severity="error", markup=False)
 
     @on(Button.Pressed, "#m-cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+def control_command_status(tab: ControlTab) -> Text:
+    """`command_status` for a Control Center tab, in the folder it starts in."""
+    folder = ops.start_folder(tab.folder) or Path(tab.folder)
+    return command_status(tab.command, folder, "in the Utility tab")
+
+
+class ControlTabEditor(ModalScreen[ControlTab | None]):
+    """Add or edit one of Control Center's tabs (DEC-31). `cfg` has the models
+    to offer, and `others` are the list's other tabs, whose names are taken."""
+
+    DEFAULT_CSS = """
+    ControlTabEditor .dialog { overflow-y: auto; }
+    ControlTabEditor .row { height: auto; }
+    ControlTabEditor .row > Label.field { width: 12; padding-top: 1; }
+    ControlTabEditor .row > Input, ControlTabEditor .row > Select { width: 1fr; }
+    ControlTabEditor .row > Static { width: 1fr; padding-top: 1; }
+    ControlTabEditor .row > Button { margin-left: 1; }
+    ControlTabEditor .hint { margin-left: 12; color: $text-muted; height: auto; margin-bottom: 1; }
+    ControlTabEditor .unused { display: none; }
+    ControlTabEditor .buttons { height: auto; margin-top: 1; }
+    ControlTabEditor .buttons > Button { margin-right: 1; }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("ctrl+s", "save", "Save"),
+    ]
+
+    def __init__(self, tab: ControlTab | None, others: list[ControlTab], cfg: Config) -> None:
+        super().__init__()
+        self.adding = tab is None
+        self.edited = tab or ControlTab()
+        self.others = others
+        self.cfg = cfg
+        self.agent = self.edited.agent or self.first_agent()
+
+    def first_agent(self) -> str:
+        """The agent offered until one is chosen."""
+        if self.cfg.default_agents:
+            return self.cfg.default_agents[0]
+        model = self.cfg.models[0]
+        levels = self.cfg.efforts_of(model)
+        return f"{model.key}/{'medium' if 'medium' in levels else levels[0]}"
+
+    def compose(self) -> ComposeResult:
+        t = self.edited
+        runs = "agent" if t.agent else "command" if t.command or self.adding else "shell"
+        with Vertical(classes="dialog"):
+            yield Label(
+                "Add a Control Center tab" if self.adding else "Edit Control Center tab",
+                classes="title",
+            )
+            with Horizontal(classes="row"):
+                yield Label("Runs", classes="field")
+                yield Select(RUNS, value=runs, allow_blank=False, id="c-runs")
+            with Horizontal(classes="row runs-command"):
+                yield Label("Command", classes="field")
+                yield Input(t.command, placeholder="(plain shell)", id="c-command")
+            yield Static(id="c-command-status", classes="hint runs-command")
+            with Horizontal(classes="row runs-agent"):
+                yield Label("Agent", classes="field")
+                yield Static(id="c-agent")
+                yield Button("Choose…", id="c-agent-pick")
+            with Horizontal(classes="row"):
+                yield Label("Tab name", classes="field")
+                yield Input(t.name, id="c-name")
+            with Horizontal(classes="row"):
+                yield Label("Folder", classes="field")
+                yield Input(
+                    t.folder,
+                    placeholder="~",
+                    id="c-folder",
+                    suggester=PathSuggester(),
+                )
+                yield Button("Browse…", id="c-browse")
+            yield Static(id="c-folder-status", classes="hint")
+            yield Static(id="c-error")
+            with Horizontal(classes="buttons"):
+                yield Button("Save", variant="primary", id="c-save")
+                yield Button("Cancel", id="c-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#c-runs", Select).focus()
+        self.refresh_fields()
+
+    def build(self) -> ControlTab:
+        """The tab as the fields have it, still knowing which entry of the
+        file it came from."""
+        runs = self.query_one("#c-runs", Select).value
+        command = self.query_one("#c-command", Input).value
+        return replace(
+            self.edited,
+            name=self.query_one("#c-name", Input).value.strip(),
+            command=command if runs == "command" and command.strip() else "",
+            agent=self.agent if runs == "agent" else "",
+            folder=self.query_one("#c-folder", Input).value.strip(),
+        )
+
+    def error(self, tab: ControlTab) -> str:
+        try:
+            config.check_control_tab(tab, self.others, self.cfg)
+        except ConfigError as e:
+            return str(e)
+        return ""
+
+    @on(Input.Changed)
+    @on(Select.Changed)
+    def refresh_fields(self) -> None:
+        tab = self.build()
+        runs = str(self.query_one("#c-runs", Select).value)
+        for kind in ("command", "agent"):
+            self.query(f".runs-{kind}").set_class(kind != runs, "unused")
+        self.query_one("#c-command-status", Static).update(control_command_status(tab))
+        key, effort = ops.parse_spec(self.agent)
+        label = labels.tab_label(self.cfg.model(key).display, effort)
+        self.query_one("#c-agent", Static).update(Text(label, style="bold"))
+        self.query_one("#c-name", Input).placeholder = label if runs == "agent" else ""
+        self.query_one("#c-folder-status", Static).update(self.folder_status(tab))
+        self.query_one("#c-error", Static).update(Text(self.error(tab), style="red"))
+
+    def folder_status(self, tab: ControlTab) -> Text:
+        if not tab.folder:
+            return Text("where it starts; empty: your home directory")
+        if not tab.folder.startswith(("/", "~")):
+            return Text("")  # the error says it
+        if ops.start_folder(tab.folder):
+            return Text("✓ where it starts", style="green")
+        return Text("✗ no such folder -- the tab won't open until there is", style="yellow")
+
+    @on(Button.Pressed, "#c-agent-pick")
+    def pick_agent(self) -> None:
+        def picked(spec: str | None) -> None:
+            if spec:
+                self.agent = spec
+                self.refresh_fields()
+
+        self.app.push_screen(AgentPicker(self.cfg, title="The agent this tab runs"), picked)
+
+    @on(Button.Pressed, "#c-browse")
+    def browse(self) -> None:
+        box = self.query_one("#c-folder", Input)
+
+        def chosen(path: Path | None) -> None:
+            if path:
+                box.value = config.tilde(path)
+                box.focus()
+
+        start = Path(box.value.strip() or "~")
+        self.app.push_screen(FolderPicker(start, "Choose where the tab starts"), chosen)
+
+    @on(Button.Pressed, "#c-save")
+    def action_save(self) -> None:
+        tab = self.build()
+        if error := self.error(tab):
+            self.notify(error, severity="error", markup=False)
+        else:
+            self.dismiss(tab)
+
+    @on(Button.Pressed, "#c-cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -450,6 +648,7 @@ class SettingsScreen(Screen[Config | None]):
     SettingsScreen .section { margin-top: 1; text-style: bold; }
     SettingsScreen #default-agents { height: auto; max-height: 12; margin-top: 1; }
     SettingsScreen #builtin-table { height: auto; max-height: 16; margin-top: 1; }
+    SettingsScreen #control-table { height: auto; max-height: 16; margin-top: 1; }
     SettingsScreen #custom-table { height: auto; max-height: 10; margin-top: 1; }
     SettingsScreen .buttons { height: auto; margin-top: 1; }
     SettingsScreen .buttons > Button { margin-right: 1; }
@@ -485,6 +684,7 @@ class SettingsScreen(Screen[Config | None]):
         self.custom: list[ModelSpec] = list(self.orig.custom_models)
         self.hidden: set[str] = set(self.orig.hide_models)
         self.default_agents: list[str] = list(self.orig.default_agents)
+        self.control_tabs: list[ControlTab] = list(self.orig.control_center.tabs)
         self.prune_extra_only = self.orig.prune >= DEFAULT_PRUNE
         # The Utility tab edits the layout by position: one row per pane of
         # self.util_layout, whose shape is a preset's or, for Custom, the file's
@@ -518,6 +718,7 @@ class SettingsScreen(Screen[Config | None]):
                         f"This session uses {self.root_override} (--root or $CORRAL_ROOT), "
                         "which overrides this setting.",
                         classes="warning",
+                        markup=False,
                     )
                 with Horizontal(classes="row"):
                     yield Label("Scan depth", classes="field")
@@ -587,6 +788,15 @@ class SettingsScreen(Screen[Config | None]):
                                     name=tool.name,
                                     classes="tool-install",
                                 )
+            with TabPane("Control Center", id="tab-control"):
+                yield Static(CONTROL_NOTE, classes="note")
+                yield DataTable(id="control-table", cursor_type="row", zebra_stripes=True)
+                with Horizontal(classes="buttons"):
+                    yield Button("Add…", id="control-add")
+                    yield Button("Edit…", id="control-edit")
+                    yield Button("Remove", id="control-remove")
+                    yield Button("Move up", id="control-up")
+                    yield Button("Move down", id="control-down")
             with TabPane("Models", id="tab-models"):
                 yield Static(
                     "The models you can open agent tabs with. Tabs are named "
@@ -664,7 +874,9 @@ class SettingsScreen(Screen[Config | None]):
         with Horizontal(id="bottom"):
             where = config.tilde(self.path)
             yield Static(
-                f"saved to {where}" + ("" if self.orig.path else " (a new file)"), id="file"
+                f"saved to {where}" + ("" if self.orig.path else " (a new file)"),
+                id="file",
+                markup=False,
             )
             yield Button("Save", variant="primary", id="save")
             yield Button("Cancel", id="cancel")
@@ -677,8 +889,10 @@ class SettingsScreen(Screen[Config | None]):
         self.query_one("#custom-table", DataTable).add_columns(
             "Key", "Tab name", "Agent", "Arguments"
         )
+        self.query_one("#control-table", DataTable).add_columns("Tab", "Runs", "Folder", "")
         self.render_models()
         self.render_agents()
+        self.render_control(0)
         self.update_tools()
         self.check_harnesses()
         self.util_toggled()
@@ -744,6 +958,7 @@ class SettingsScreen(Screen[Config | None]):
             custom_models=tuple(self.custom if custom is None else custom),
             hide_models=frozenset(self.hidden),
             default_agents=tuple(self.default_agents),
+            control_center=ControlCenter(tuple(self.control_tabs)),
         )
 
     def spec_label(self, spec: str) -> Text:
@@ -955,10 +1170,17 @@ class SettingsScreen(Screen[Config | None]):
         self.update_tools()
         for i in range(len(self.util_layout)):
             self.update_util_status(i)
+        self.render_control()
         if res.action == "installed":
-            self.notify(f"{name} installed: {config.tilde(Path(res.path or ''))}")
+            self.notify(f"{name} installed: {config.tilde(Path(res.path or ''))}", markup=False)
         elif res.action != "have":
-            self.notify(res.error, title=f"{name} was not installed", severity="error", timeout=10)
+            self.notify(
+                res.error,
+                title=f"{name} was not installed",
+                severity="error",
+                timeout=10,
+                markup=False,
+            )
 
     async def run_install(self, name: str) -> tools.InstallResult:
         """Hand the terminal to the installer (it may ask for a password or
@@ -972,6 +1194,95 @@ class SettingsScreen(Screen[Config | None]):
                 return res
         except SuspendNotSupported:
             return await asyncio.to_thread(tools.install, name, capture=True)
+
+    # control center (DEC-31)
+
+    def render_control(self, highlight: int | None = None) -> None:
+        """The Corral tab, which is fixed, then self.control_tabs."""
+        table = self.query_one("#control-table", DataTable)
+        row = table.cursor_row if highlight is None else highlight + 1
+        table.clear()
+        table.add_row(
+            Text(CORRAL_TAB), Text("corral; always the first tab", style="dim"), Text("~"), Text("")
+        )
+        for tab, label in zip(
+            self.control_tabs, ops.control_tab_labels(self.draft_config()), strict=True
+        ):
+            runs = Text(" ".join((tab.command or tab.agent).split()) or "plain shell")
+            if not tab.command and not tab.agent:
+                runs.stylize("dim")
+            folder = Text(tab.folder or "~")
+            for cell in (runs, folder):
+                cell.truncate(32, overflow="ellipsis")
+            table.add_row(Text(label, style="bold"), runs, folder, self.control_warning(tab))
+        table.move_cursor(row=max(0, min(row, len(self.control_tabs))))
+        self.update_control_buttons()
+
+    def control_warning(self, tab: ControlTab) -> Text:
+        """What would keep the tab from running what it says, at a glance."""
+        folder = ops.start_folder(tab.folder)
+        if folder is None:
+            return Text("✗ no such folder", style="yellow")
+        if tab.command and (prog := tools.missing_program(tab.command, folder)):
+            return Text(f"✗ {prog} is not installed", style="yellow")
+        return Text("")
+
+    def control_index(self) -> int | None:
+        """The highlighted tab's place in self.control_tabs, None on Corral's."""
+        table = self.query_one("#control-table", DataTable)
+        i = table.cursor_row - 1
+        return i if 0 <= i < len(self.control_tabs) else None
+
+    @on(DataTable.RowHighlighted, "#control-table")
+    def update_control_buttons(self) -> None:
+        fixed = self.control_index() is None
+        for name in ("edit", "remove", "up", "down"):
+            self.query_one(f"#control-{name}", Button).disabled = fixed
+
+    @on(Button.Pressed, "#control-add")
+    def control_add(self) -> None:
+        def done(tab: ControlTab | None) -> None:
+            if tab:
+                self.control_tabs.append(tab)
+                self.render_control(len(self.control_tabs) - 1)
+
+        self.app.push_screen(
+            ControlTabEditor(None, list(self.control_tabs), self.draft_config()), done
+        )
+
+    @on(Button.Pressed, "#control-edit")
+    @on(DataTable.RowSelected, "#control-table")
+    def control_edit(self) -> None:
+        i = self.control_index()
+        if i is None:
+            return
+
+        def done(tab: ControlTab | None) -> None:
+            if tab:
+                self.control_tabs[i] = tab
+                self.render_control(i)
+
+        others = [t for n, t in enumerate(self.control_tabs) if n != i]
+        self.app.push_screen(
+            ControlTabEditor(self.control_tabs[i], others, self.draft_config()), done
+        )
+
+    @on(Button.Pressed, "#control-remove")
+    def control_remove(self) -> None:
+        i = self.control_index()
+        if i is not None:
+            del self.control_tabs[i]
+            self.render_control(min(i, len(self.control_tabs) - 1))
+            if not self.control_tabs:  # the button is disabled now
+                self.query_one("#control-table", DataTable).focus()
+
+    @on(Button.Pressed, "#control-up")
+    @on(Button.Pressed, "#control-down")
+    def control_move(self, event: Button.Pressed) -> None:
+        step = -1 if event.button.id == "control-up" else 1
+        j = _move(self.control_tabs, self.control_index(), step)
+        if j is not None:
+            self.render_control(j)
 
     # harnesses
 
@@ -1001,9 +1312,9 @@ class SettingsScreen(Screen[Config | None]):
         hint = self.query_one(f"#h-{name}-hint", Static)
         if self.query_one(f"#h-{name}-command", Input).value.strip():
             detected = shlex.join(st.detected) if st.detected else "nothing (not installed)"
-            hint.update(f"yours, instead of {detected}; empty it to go back")
+            hint.update(Text(f"yours, instead of {detected}; empty it to go back"))
         elif st.detected:
-            hint.update(f"empty: the way it was installed ({st.via})")
+            hint.update(Text(f"empty: the way it was installed ({st.via})"))
         else:
             hint.update("empty: worked out once it's installed")
 
@@ -1034,7 +1345,7 @@ class SettingsScreen(Screen[Config | None]):
                 Text(m.key, style=dim),
                 Text(m.display, style=dim),
                 config.SOURCE_NAMES.get(m.source, m.source),
-                " ".join(draft.efforts_of(m)),
+                Text(" ".join(draft.efforts_of(m))),
                 status,
                 key=m.key,
             )
@@ -1045,7 +1356,8 @@ class SettingsScreen(Screen[Config | None]):
         table = self.query_one("#custom-table", DataTable)
         table.clear()
         for m in self.custom:
-            table.add_row(m.key, m.display, m.tool, join_args(m.args), key=m.key)
+            cells = (m.key, m.display, m.tool, join_args(m.args))
+            table.add_row(*(Text(c) for c in cells), key=m.key)
         if custom is not None and self.custom:
             table.move_cursor(row=max(0, min(custom, len(self.custom) - 1)))
         self.update_hide_button()
@@ -1068,14 +1380,38 @@ class SettingsScreen(Screen[Config | None]):
         table = self.query_one("#custom-table", DataTable)
         return table.cursor_row if self.custom and table.row_count else None
 
-    def drop_unoffered_defaults(self, display: str) -> None:
-        """Take default agent tabs whose model is no longer offered out."""
+    def drop_unoffered(self, display: str) -> None:
+        """Take out the default agent tabs and Control Center tabs whose model
+        is no longer offered, saying so (DEC-31)."""
         offered = {m.key for m in self.draft_config().models}
+
+        def stays(spec: str) -> bool:
+            return not spec or ops.parse_spec(spec)[0] in offered
+
         before = len(self.default_agents)
-        self.default_agents = [s for s in self.default_agents if ops.parse_spec(s)[0] in offered]
+        self.default_agents = [s for s in self.default_agents if stays(s)]
         if len(self.default_agents) != before:
-            self.notify(f"{display} was also removed from the default agent tabs")
+            self.notify(f"{display} was also removed from the default agent tabs", markup=False)
+        gone = [t.name or t.agent for t in self.control_tabs if not stays(t.agent)]
+        self.control_tabs = [t for t in self.control_tabs if stays(t.agent)]
+        if gone:
+            self.notify(
+                f"Control Center's tabs running {display} were also removed: {', '.join(gone)}",
+                markup=False,
+            )
         self.render_agents()
+        self.render_control()
+
+    def rename_model(self, old: str, new: str) -> None:
+        """Keep the agent tabs of a model whose key changed pointing at it,
+        each with the effort it gave, if any (DEC-31)."""
+
+        def renamed(spec: str) -> str:
+            key, slash, effort = spec.partition("/")
+            return f"{new}{slash}{effort}" if key == old else spec
+
+        self.default_agents = [renamed(s) for s in self.default_agents]
+        self.control_tabs = [replace(t, agent=renamed(t.agent)) for t in self.control_tabs]
 
     @on(Button.Pressed, "#builtin-hide")
     def builtin_hide(self) -> None:
@@ -1090,7 +1426,7 @@ class SettingsScreen(Screen[Config | None]):
                 return
             self.hidden.add(m.key)
         self.render_models()
-        self.drop_unoffered_defaults(m.display)
+        self.drop_unoffered(m.display)
 
     @on(Button.Pressed, "#builtin-customize")
     @on(DataTable.RowSelected, "#builtin-table")
@@ -1107,21 +1443,26 @@ class SettingsScreen(Screen[Config | None]):
 
         def done(spec: ModelSpec | None) -> None:
             if spec:
-                self.custom.append(spec)
-                self.render_models(custom=len(self.custom) - 1)
+                self.add_custom(spec)
 
         taken = {c.key for c in self.custom}
         self.app.push_screen(
             ModelEditor(m, self.kinds, taken, self.draft_config().efforts_for, new=True), done
         )
 
+    def add_custom(self, spec: ModelSpec) -> None:
+        """Add a custom model, which may replace a built-in that tabs run."""
+        self.custom.append(spec)
+        self.render_models(custom=len(self.custom) - 1)
+        self.render_agents()
+        self.render_control()
+
     @on(Button.Pressed, "#model-add")
     def model_add(self) -> None:
 
         def done(spec: ModelSpec | None) -> None:
             if spec:
-                self.custom.append(spec)
-                self.render_models(custom=len(self.custom) - 1)
+                self.add_custom(spec)
 
         taken = {m.key for m in self.custom}
         self.app.push_screen(
@@ -1142,14 +1483,11 @@ class SettingsScreen(Screen[Config | None]):
             if not spec:
                 return
             self.custom[i] = spec
-            if spec.key != old.key:  # keep default agents pointing at it
-                self.default_agents = [
-                    f"{spec.key}/{e}" if k == old.key else s
-                    for s in self.default_agents
-                    for k, e in [ops.parse_spec(s)]
-                ]
+            if spec.key != old.key:
+                self.rename_model(old.key, spec.key)
             self.render_models(custom=i)
             self.render_agents()
+            self.render_control()
 
         taken = {m.key for m in self.custom} - {old.key}
         self.app.push_screen(
@@ -1167,7 +1505,7 @@ class SettingsScreen(Screen[Config | None]):
             return
         self.custom.pop(i)
         self.render_models(custom=i)
-        self.drop_unoffered_defaults(gone.display)
+        self.drop_unoffered(gone.display)
 
     @on(Button.Pressed, "#model-up")
     @on(Button.Pressed, "#model-down")
@@ -1228,6 +1566,7 @@ class SettingsScreen(Screen[Config | None]):
             refresh_seconds=refresh,
             agent_timeout_ms=int(timeout * 1000),
             utility=utility,
+            control_center=ControlCenter(tuple(self.control_tabs)),
             harnesses={h.name: self.harness_settings(h.name) for h in harnesses.HARNESSES},
             custom_models=tuple(self.custom),
             hide_models=frozenset(self.hidden),
@@ -1248,7 +1587,7 @@ class SettingsScreen(Screen[Config | None]):
             config.save(cfg, self.path)
             saved = config.load_file(self.path)
         except ConfigError as e:
-            self.notify(str(e), title="Not saved", severity="error", timeout=8)
+            self.notify(str(e), title="Not saved", severity="error", timeout=8, markup=False)
             return
         self.dismiss(saved)
 

@@ -86,7 +86,7 @@ async def test_save_applies_root_and_utility(app, cfg_path, tmp_path):
     assert data["root"] == str(other)
     assert data["utility"]["top"] == "htop"
     assert cfg_path.read_text().startswith("# mine\n")
-    assert cfg_path.read_text().endswith(control)  # not on the screen, but kept
+    assert cfg_path.read_text().endswith(control)  # unchanged there, so kept
 
 
 async def test_nested_folders_switch_rescans_and_saves(app, cfg_path, tmp_path):
@@ -515,8 +515,12 @@ async def test_browse_picks_a_folder(app, root):
 
 def test_command_status():
     assert "plain shell" in command_status("").plain
-    assert command_status("true --x").plain.startswith("✓")
+    assert command_status("env --x").plain.startswith("✓")
     assert "not installed" in command_status("no-such-program-zz").plain
+    assert command_status("A=1 env").plain.startswith("✓")
+    assert "as written" in command_status("while true; do date; done").plain
+    assert "project's folder" in command_status("./dev.sh").plain
+    assert "can't parse" in command_status("'open").plain
 
 
 async def test_main_screen_keys_do_nothing_on_other_screens(app, herdr, root):

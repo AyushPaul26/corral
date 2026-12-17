@@ -9,7 +9,6 @@ and returns a result dataclass that the CLI prints or dumps as JSON.
 from __future__ import annotations
 
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -168,6 +167,16 @@ def in_git_work_tree(path: str) -> bool:
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
+def can_run(command: str, folder: Path, report: Report) -> bool:
+    """Whether a pane starting in `folder` can run a command; reports a
+    program that isn't installed, which leaves a plain shell (DEC-20)."""
+    prog = tools.missing_program(command, folder)
+    if prog:
+        hint = f"; corral tools install {prog}" if tools.known(prog) else ""
+        report(f"  skip   {prog} — not installed (plain shell instead{hint})", error=True)
+    return not prog
+
+
 def build_utility_tab(
     h: Herdr, cfg: Config, tab: str, root_pane: str, cwd: str, label: str, report: Report
 ) -> str:
@@ -203,10 +212,7 @@ def build_utility_tab(
             if not in_git:
                 report(f"  skip   {cmd} — not in a git work tree (plain shell instead)", error=True)
                 continue
-        prog = tools.program(cmd)
-        if not prog or not shutil.which(prog):
-            hint = f"; corral tools install {prog}" if prog and tools.known(prog) else ""
-            report(f"  skip   {cmd} — not installed (plain shell instead{hint})", error=True)
+        if not can_run(cmd, Path(cwd), report):
             continue
         try:
             h.pane_run(ids[pane.name], cmd)
@@ -586,29 +592,6 @@ def close(
     return out
 
 
-# Shell words that run things but aren't programs on PATH.
-SHELL_BUILTINS = frozenset({".", "cd", "eval", "exec", "export", "source"})
-_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
-
-
-def missing_program(command: str, folder: Path) -> str:
-    """The program a shell command starts with, when it isn't installed, else
-    "". `VAR=x` words before it are skipped, and a path is looked up from
-    `folder`, where the command runs. A command that can't be parsed counts
-    as missing: the shell couldn't run it either."""
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return command
-    prog = next((w for w in words if not _ASSIGNMENT.match(w)), "")
-    if not prog or prog in SHELL_BUILTINS:
-        return ""
-    path = prog
-    if "/" in prog:
-        path = str(folder / (expand_user(prog) or prog))
-    return "" if shutil.which(path) else prog
-
-
 def control_tab_labels(cfg: Config) -> list[str]:
     """The labels Control Center's configured tabs get: their names, and
     `Model•effort` for an unnamed agent, with DEC-9's "-2" when a tab has it."""
@@ -625,18 +608,24 @@ def control_tab_labels(cfg: Config) -> list[str]:
     return out
 
 
+def start_folder(folder: str) -> Path | None:
+    """The folder a Control Center tab's `folder` names (DEC-31), home when
+    it is unset, or None when it isn't there."""
+    path = expand_user(folder or "~")
+    try:
+        return path if path is not None and path.is_dir() else None
+    except OSError:  # a folder above it can't be read
+        return None
+
+
 def build_control_tab(
     h: Herdr, cfg: Config, ws: str, t: ControlTab, label: str, report: Report
 ) -> TabResult:
     """Open one configured Control Center tab (DEC-31). A missing folder or a
     herdr error fails this tab only, so it never raises HerdrError; a command
     whose program isn't installed leaves a plain shell and isn't a failure."""
-    folder = expand_user(t.folder or "~")
-    try:
-        found = folder is not None and folder.is_dir()
-    except OSError:  # a folder above it can't be read
-        found = False
-    if folder is None or not found:
+    folder = start_folder(t.folder)
+    if folder is None:
         error = f"no such folder: {t.folder or '~'}"
         report(f"  FAILED {label} — {error}", error=True)
         return TabResult(label, "failed", error=error)
@@ -655,11 +644,8 @@ def build_control_tab(
                 cfg.agent_timeout_ms,
                 model.args_for(effort),
             )
-        elif t.command:
-            if prog := missing_program(t.command, folder):
-                report(f"  skip   {prog} — not installed (plain shell instead)", error=True)
-            else:
-                h.pane_run(pane, t.command)
+        elif t.command and can_run(t.command, folder, report):
+            h.pane_run(pane, t.command)
     except HerdrError as e:
         left = f"; pane {pane} left at a shell" if pane else ""
         report(f"  FAILED {label} — {e.message}{left}", error=True)

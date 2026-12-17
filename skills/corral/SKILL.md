@@ -145,9 +145,9 @@ on macOS too. `corral config init` writes a commented starter file, and
 `corral config show` prints the settings in effect. The root can also come
 from `--root` or `$CORRAL_ROOT`. `scan_depth` sets how deep below each
 top-level folder `ls` looks for nested repos, and `nested_folders = true`
-also lists the plain folders there. People can also change every setting but
-Control Center's tabs from the TUI's settings screen (press `,`), so point a
-user there rather than hand-editing the file for them unless they ask.
+also lists the plain folders there. People can also change every setting
+from the TUI's settings screen (press `,`), so point a user there rather than
+hand-editing the file for them unless they ask.
 
 `[[utility.panes]]` lists the utility tab's panes in the order they're
 built: each has a `name` and a `command` (`""` is a plain shell), and every
@@ -163,16 +163,19 @@ or `panes`, not both, and a bad layout exits 2. `corral config show` prints
 "direction", "percent", "focus", "git_only"}, …]}`, the shorthand expanded
 and `split`, `direction` and `percent` null on the first pane. A pane whose
 program isn't installed, or a git-only pane outside a repo, gets a plain
-shell, and `corral up` reports it. `corral tools --json` says which `panes`
+shell, and `corral up` reports it. Shell syntax, builtins and variables run as written
+(`cd web && npm run dev`, `$EDITOR notes.md`), and a relative path is looked
+up from the project's folder. `corral tools --json` says which `panes`
 (by name) run each program, whether yazi and lazygit are installed and how
-corral would install them;
+corral would install them; it leaves out panes that run shell syntax or a
+relative path.
 `corral tools install [yazi|lazygit]` installs them with Homebrew, pacman or
 go. It installs software on the user's machine (pacman runs under sudo), so
 ask before running it.
 
 `[[control_center.tabs]]` lists the tabs `corral --fresh` opens in Control
-Center after its `Corral` tab, in order. When the user asks for one, edit the
-file:
+Center after its `Corral` tab, in order. The settings screen's Control Center
+tab edits the same list. When the user asks you for a tab, edit the file:
 
 ```toml
 [[control_center.tabs]]        # a command
