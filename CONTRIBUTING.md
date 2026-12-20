@@ -4,7 +4,7 @@
 
 ```sh
 uv sync
-uv run pytest
+uv run pytest                 # in parallel (pytest-xdist); -n0 runs it in one process
 uv run ruff check . && uv run ruff format --check .
 uv run ty check               # types (ty is pinned: it's pre-1.0)
 uv run corral --help          # the dev install
@@ -20,6 +20,7 @@ The code is laid out in layers, each depending only on the ones above it:
 | `projects.py` | scanning the root, workspace matching |
 | `tools.py` | the program a pane's command runs and whether it's installed; installing yazi and lazygit |
 | `harnesses.py` | the agent CLIs (Claude Code, Codex): versions, install method, upgrading them |
+| `plugin.py` | corral's agent plugin in each harness, read through the harness's own plugin commands |
 | `ops.py` | the operations: `up`, `tab`, `stop`, `close`, `reveal`, `fresh`, `favorite`, `move_favorite` |
 | `cli.py` | argparse front end, human and `--json` output |
 | `tui/app.py` | the Textual app; calls `ops` in worker threads |

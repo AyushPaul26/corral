@@ -33,6 +33,7 @@ corral ls --favorites --json  # only the user's favorite projects
 corral models --json        # model keys, tools, effort levels
 corral tools --json         # the utility tab's programs: installed?, how to install
 corral harnesses --json     # Claude Code and Codex: installed and latest version, upgrade command
+corral plugin --json        # corral's agent plugin in each: installed?, version, marketplace
 ```
 
 In `ls` output each project has `favorite` (true for the user's favorite
@@ -282,6 +283,29 @@ in `corral harnesses --json`; `latest` is null when it couldn't check). Run it
 with `--dry-run` first to show the commands and versions, and ask before
 upgrading: it changes software on the user's machine. Agents already running keep their
 version until restarted.
+
+`corral plugin --json` reports corral's agent plugin (these skills) per
+harness: `{version, ref, harnesses: [{name, title, installed, plugin_installed,
+plugin_version, enabled, source, ref, pinned, current, error}]}`. `installed`
+is the harness; `source` is the corral marketplace's (`chocs-cat/corral`, or
+null when it isn't added), `ref` the tag it is pinned to. corral wants it
+pinned to its own release tag (the top-level `ref`); `current` says it is.
+Codex doesn't report a marketplace's ref, so there `ref` and `pinned` are
+null and `current` goes by version. `error` says why a harness's plugins
+couldn't be read.
+
+`corral plugin install [claude|codex]` installs the plugin at user level, or
+brings a stale or unpinned one to corral's tag: it adds the `chocs-cat/corral`
+marketplace pinned to corral's release, removing and re-adding one from
+elsewhere or at another ref, then installs the plugin. One already `current`
+is left alone. With no name it does both, skipping (`action: "skipped"`) a
+harness that isn't installed; a named one that isn't is `not-installed` and
+exits 1. `--json` gives one `{name, action, commands, before, after, error}`
+per harness, `action` one of `installed`, `updated`, `current`, `planned`
+(`--dry-run`), `skipped`, `not-installed`, `failed`; a failure in one harness
+exits 1 with the other still done. It changes the harnesses' settings: run it
+with `--dry-run` first and ask before installing. A running session picks the
+plugin up when restarted.
 
 `corral models --json` lists the models, each with its `source` and effort
 levels; check it rather than guessing a key. Built-in models come from the
