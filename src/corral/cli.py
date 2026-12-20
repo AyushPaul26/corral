@@ -479,6 +479,7 @@ def cmd_config(ctx: Ctx) -> int:
             "models": [asdict(m) for m in cfg.models],
             "hide_models": sorted(cfg.hide_models),
             "favorites": list(cfg.favorites),
+            "plugin": {"install": cfg.plugin_install},
         }
         print(json.dumps(shown, indent=2, ensure_ascii=False))
     return EXIT_OK
@@ -500,6 +501,78 @@ def cmd_tui(ctx: Ctx) -> int:
 
 def _on_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+PLUGIN_QUESTION = (
+    "corral has an agent plugin for {names}: skills that teach agents corral's CLI, "
+    "pinned to corral {version}.\nInstall it? [y]es, [n]ot now, [d]on't ask again: "
+)
+
+
+def _config_file(ctx: Ctx) -> Path:
+    return Path(ctx.args.config).expanduser() if ctx.args.config else config.config_path()
+
+
+def _plugin_look_wanted(ctx: Ctx) -> bool:
+    """Whether this run looks at the plugin before its command (DEC-33 "How
+    often the CLI looks"): interactive, not --json, not a plugin command or
+    the TUI, installing on, and a look due."""
+    return (
+        _on_terminal()
+        and not ctx.json
+        # `corral plugin [install]` do it themselves; the TUI looks at every start.
+        and ctx.args.func not in (cmd_plugin, cmd_plugin_install, cmd_tui)
+        and ctx.cfg.plugin_install
+        and plugin.look_due()
+    )
+
+
+def _plugin_look(ctx: Ctx) -> None:
+    """DEC-33's automatic path on the CLI: re-pin a stale plugin without
+    asking, offer a missing one once, and say in one line what failed. It
+    never changes the command's exit code."""
+    say = sys.stderr
+    decisions = plugin.decide()
+    plugin.record_look()
+    for d in decisions:
+        if d.action == plugin.UNREADABLE:
+            print(f"corral: couldn't read {d.title}'s plugins: {d.status.error}", file=say)
+        elif d.action == plugin.REPIN:
+            r = plugin.repin(d)
+            if r.ok:
+                print(
+                    f"corral: updated its plugin in {d.title} to {r.after}, "
+                    f"pinned to {plugin.tag()}",
+                    file=say,
+                )
+            else:
+                why = r.error.splitlines()[0] if r.error else r.action
+                print(f"corral: couldn't update its plugin in {d.title}: {why}", file=say)
+    offered = [d for d in decisions if d.action == plugin.OFFER]
+    if not offered:
+        return
+    names = " and ".join(d.title for d in offered)
+    print(PLUGIN_QUESTION.format(names=names, version=__version__), end="", file=say, flush=True)
+    answer = sys.stdin.readline().strip().lower()
+    if answer in ("y", "yes"):
+        for d, r in zip(offered, plugin.install_offered(offered), strict=True):
+            title = d.title
+            if r.ok:
+                print(f"corral: installed its plugin in {title} ({r.after})", file=say)
+            else:
+                why = r.error.splitlines()[0] if r.error else r.action
+                print(f"corral: couldn't install its plugin in {title}: {why}", file=say)
+    elif answer in ("d", "don't", "dont", "never"):
+        path = _config_file(ctx)
+        try:
+            plugin.stop_offering(path)
+        except ConfigError as e:
+            print(f"corral: couldn't save the setting: {e}", file=say)
+        else:
+            print(
+                f"corral: won't offer it again ([plugin] install = false in {config.tilde(path)})",
+                file=say,
+            )
 
 
 def _tui_command(ctx: Ctx) -> str:
@@ -805,7 +878,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Show, for Claude Code (claude) and Codex (codex), whether corral's "
         "agent plugin is installed, at which version, and the marketplace it comes from. "
         "corral wants it from the chocs-cat/corral marketplace, pinned to its own release "
-        "tag, so the skills describe the commands you have.",
+        "tag, so the skills describe the commands you have. When the TUI starts, or a "
+        "command runs at a terminal (at most daily), corral offers it where it is "
+        "missing and re-pins a stale one; `[plugin] install = false` in the config "
+        "turns that off.",
     )
     pg.set_defaults(func=cmd_plugin)
     pg_sub = pg.add_subparsers(dest="plugin_command", metavar="COMMAND")
@@ -816,8 +892,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Install corral's plugin at user level through each harness's own "
         "plugin commands: add the chocs-cat/corral marketplace pinned to this corral's "
         "release tag, then install the plugin. A marketplace from elsewhere or at another "
-        "tag is removed and added again, and the plugin updated. One already at corral's "
-        "version is left alone. With no names, does both, skipping one not installed.",
+        "tag (a local checkout too) is removed and added again, and the plugin updated. "
+        "One already at corral's version is left alone. With no names, does both, "
+        "skipping one not installed. It works whatever the config's [plugin] install.",
     )
     pi.add_argument("name", nargs="*", help="claude, codex (default: the installed ones)")
     pi.add_argument("-n", "--dry-run", action="store_true", help="print the commands only")
@@ -851,6 +928,11 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
     try:
         ctx = Ctx(args)
+        if _plugin_look_wanted(ctx):
+            try:
+                _plugin_look(ctx)
+            except Exception as e:  # the command runs on whatever happens here
+                print(f"corral: couldn't look at its plugin: {e}", file=sys.stderr)
         return args.func(ctx)
     except ConfigError as e:
         print(f"corral: {e}", file=sys.stderr)
