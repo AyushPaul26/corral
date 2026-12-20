@@ -664,6 +664,26 @@ def test_up_prompt_json(run, herdr, root, clock, capsys):
     assert len(herdr.prompts) == 2
 
 
+def test_tab_prompt_wait_error_prints_every_tab_and_exits_1(run, herdr, root, clock, capsys):
+    ws, _, _ = herdr.create_workspace(str(root / "courses"), "courses")
+    herdr.get_fails.add("claude-opus-high")  # #123
+    code = run("tab", "opus/high", "sonnet", "-w", ws, "--prompt", "go", "--json")
+    out = json.loads(capsys.readouterr().out)
+    assert [(t["label"], t["prompted"]) for t in out] == [
+        ("Opus•high", False),
+        ("Sonnet•medium", True),
+    ]
+    assert out[0]["prompt_error"]
+    assert code == cli.EXIT_FAILED
+
+
+def test_dash_leading_prompt_text_goes_with_equals(run, herdr, root, clock, capsys):
+    ws, _, _ = herdr.create_workspace(str(root / "courses"), "courses")
+    assert run("tab", "sonnet", "-w", ws, "--prompt=-v is verbose", "--json") == cli.EXIT_OK
+    [t] = json.loads(capsys.readouterr().out)
+    assert herdr.prompts == [(t["pane"], "-v is verbose")]  # #121
+
+
 def test_up_prompt_not_ready_exits_1(run, herdr, root, clock, capsys):
     herdr.status_seq["claude-sonnet-medium"] = ["working"]
     assert run("up", str(root / "courses"), "--prompt", "go", "--json") == cli.EXIT_FAILED
