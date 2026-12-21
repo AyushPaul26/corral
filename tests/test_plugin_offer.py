@@ -260,6 +260,21 @@ def test_a_version_mismatch_re_pins_without_a_question(stubs, term, capsys):
     assert f"updated its plugin in Claude Code to {__version__}" in capsys.readouterr().err
 
 
+def test_an_automatic_repin_leaves_a_disabled_claude_plugin_disabled(stubs, term):
+    stubs.install(
+        "claude",
+        source=REPO,
+        ref="v0.1.0",
+        plugin="0.1.0",
+        enabled=False,
+        remove_uninstalls=True,
+    )
+    assert term("config", "path")[:2] == (0, 0)
+    st = plugin.status_of("claude")
+    assert st.current
+    assert st.enabled is False
+
+
 def test_a_failed_re_pin_is_one_line_and_leaves_the_exit_code(stubs, term, capsys):
     stubs.install("claude", source=REPO, ref="v0.1.0", plugin="0.1.0", fail=("add",))
     assert term("config", "path")[:2] == (0, 0)

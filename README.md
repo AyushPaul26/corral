@@ -380,6 +380,7 @@ installed at user level with the harness's own plugin commands, from the
 marketplace pinned to the tag of your corral's release, so the skills
 describe the commands you have. After you upgrade corral, or if you
 installed the plugin by hand, corral re-pins and updates it without asking.
+An update keeps a disabled Claude Code plugin disabled.
 A marketplace added from a local checkout is left alone. A command looks at
 most once a day (and after an upgrade), keeping the time of its last look in
 `~/.local/state/corral` (`$XDG_STATE_HOME/corral`); a `--json` or piped run

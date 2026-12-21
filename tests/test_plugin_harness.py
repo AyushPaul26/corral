@@ -180,6 +180,50 @@ def test_an_unpinned_or_older_install_is_re_pinned(stubs, capsys, ref, remove_un
     assert stubs.state("claude")["market"] == {"source": REPO, "ref": TAG}
 
 
+@pytest.mark.parametrize("remove_uninstalls", [False, True], ids=["kept", "uninstalled"])
+def test_repin_preserves_a_disabled_claude_plugin(stubs, capsys, remove_uninstalls):
+    stubs.install(
+        "claude",
+        source=REPO,
+        ref="v0.1.0",
+        plugin="0.1.0",
+        enabled=False,
+        remove_uninstalls=remove_uninstalls,
+    )
+    assert plugin.status_of("claude").enabled is False
+
+    code, res = install_json(capsys, "claude")
+
+    assert code == 0
+    assert res["claude"]["action"] == "updated"
+    assert plugin.status_of("claude").enabled is False
+    changes = stubs.changes("claude")
+    disable = ["plugin", "disable", "corral@corral", "--scope", "user"]
+    if remove_uninstalls:
+        assert changes[-2:] == [disable, ["plugin", "update", "corral@corral", "--scope", "user"]]
+    else:
+        assert disable not in changes
+    assert [cmd[1:] for cmd in res["claude"]["commands"]] == changes
+
+
+def test_failed_update_still_leaves_a_reinstalled_claude_plugin_disabled(stubs, capsys):
+    stubs.install(
+        "claude",
+        source=REPO,
+        ref="v0.1.0",
+        plugin="0.1.0",
+        enabled=False,
+        remove_uninstalls=True,
+        fail=("update",),
+    )
+
+    code, res = install_json(capsys, "claude")
+
+    assert code == 1
+    assert res["claude"]["action"] == "failed"
+    assert plugin.status_of("claude").enabled is False
+
+
 def test_a_hand_install_at_corrals_version_is_pinned(stubs, capsys):
     stubs.install("claude", source=REPO, plugin=__version__)
     code, res = install_json(capsys, "claude")

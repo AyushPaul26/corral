@@ -64,7 +64,8 @@ if args[:1] == ["list"]:
     if name == "claude":
         rows = [{{"id": "other@x", "version": "1", "scope": "user", "enabled": True}}]
         if v:
-            rows.append({{"id": "corral@corral", "version": v, "scope": "user", "enabled": True}})
+            rows.append({{"id": "corral@corral", "version": v, "scope": "user",
+                          "enabled": st["enabled"]}})
         done(0, json.dumps(rows))
     rows = [] if not v else [{{"pluginId": "corral@corral", "version": v, "installed": True,
                                "enabled": True}}]
@@ -92,7 +93,14 @@ if args[:1] in (["install"], ["add"]):
     # Claude Code leaves an installed plugin at its version, and exits 0.
     if name == "codex" or not st["plugin"]:
         st["plugin"] = installed_version()
+        st["enabled"] = True
     done(0, "{{}}")
+if args[:1] == ["disable"] and name == "claude":
+    fail("disable")
+    if not st["plugin"]:
+        done(1)
+    st["enabled"] = False
+    done(0)
 if args[:1] == ["update"] and name == "claude":
     fail("update")
     if not st["market"] or not st["plugin"]:
@@ -114,6 +122,7 @@ class Stubs:
         source: str | None = None,
         ref: str | None = None,
         plugin: str | None = None,
+        enabled: bool = True,
         fail: tuple[str, ...] = (),
         remove_uninstalls: bool = False,
     ) -> None:
@@ -130,6 +139,7 @@ class Stubs:
         state = {
             "market": market,
             "plugin": plugin,
+            "enabled": enabled,
             "fail": list(fail),
             "remove_uninstalls": remove_uninstalls,
             "log": [],

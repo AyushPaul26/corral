@@ -587,7 +587,8 @@ harness:
 - The plugin is installed from a source that isn't a local path but isn't
   current (a version other than corral's, or, in Claude Code, a marketplace
   not pinned to corral's tag, such as a hand install tracking the default
-  branch): it re-pins and updates without asking.
+  branch): it re-pins and updates without asking. A disabled Claude Code
+  plugin stays disabled even when removing the marketplace uninstalls it.
 - The `corral` marketplace's source is a local path (a contributor's
   checkout): it leaves that harness alone, neither offering nor re-pinning.
   Only `corral plugin install` replaces it.

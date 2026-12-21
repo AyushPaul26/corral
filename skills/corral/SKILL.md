@@ -310,7 +310,8 @@ plugin up when restarted.
 
 On its own, corral offers the plugin when the TUI starts and when a command
 runs at a terminal (at most daily), re-pins a stale one without asking, and
-leaves a local-path marketplace alone. A `--json` or non-terminal run never
+leaves a local-path marketplace alone. Updating a disabled Claude Code
+plugin keeps it disabled. A `--json` or non-terminal run never
 does any of that, so your commands change no harness setup. The config's
 `[plugin] install = false` turns it off; `corral plugin install` works
 either way.

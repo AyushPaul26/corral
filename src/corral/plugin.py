@@ -207,7 +207,8 @@ def steps(st: PluginStatus) -> list[list[str]]:
     that and `add` updates it. Claude Code uninstalls it or, run from the
     home directory as here, keeps it at its old version, which `install`
     then leaves alone; so a plugin that was there is installed, then updated
-    (each does nothing when the other did the work)."""
+    (each does nothing when the other did the work). Restore a disabled
+    plugin's state immediately after installation, before updating it."""
     if st.current:
         return []
     exe = st.name
@@ -223,6 +224,8 @@ def steps(st: PluginStatus) -> list[list[str]]:
         return [install]
     todo = [remove, add, install] if st.source else [add, install]
     if exe == "claude" and st.plugin_installed:
+        if st.enabled is False:
+            todo.append([exe, "plugin", "disable", PLUGIN_ID, "--scope", "user"])
         todo.append([exe, "plugin", "update", PLUGIN_ID, "--scope", "user"])
     return todo
 
@@ -249,24 +252,32 @@ def install(name: str, *, named: bool = True, dry_run: bool = False) -> InstallR
         return InstallResult(name, "current", [], before, before)
     if dry_run:
         return InstallResult(name, "planned", todo, before)
-    for i, argv in enumerate(todo):
+    ran: list[list[str]] = []
+    for argv in todo:
+        # Claude Code can retain an already-disabled install. Don't ask it to
+        # disable that copy again; the dry-run plan still shows the possible step.
+        if argv[:3] == ["claude", "plugin", "disable"] and status_of(name).enabled is False:
+            continue
+        ran.append(argv)
         try:
             proc = _run(argv, INSTALL_TIMEOUT_S)
         except PluginError as e:
-            return InstallResult(name, "failed", todo[: i + 1], before, error=str(e))
+            return InstallResult(name, "failed", ran, before, error=str(e))
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
             why = f"{' '.join(argv)} exited with status {proc.returncode}"
             after = status_of(name).plugin_version
-            return InstallResult(
-                name, "failed", todo[: i + 1], before, after, "\n".join([why, *tail])
-            )
+            return InstallResult(name, "failed", ran, before, after, "\n".join([why, *tail]))
     now = status_of(name)
     action = "updated" if st.plugin_installed else "installed"
     if not now.current:
         why = now.error or f"the plugin is at {now.plugin_version or 'nothing'}, not {__version__}"
-        return InstallResult(name, "failed", todo, before, now.plugin_version, why)
-    return InstallResult(name, action, todo, before, now.plugin_version)
+        return InstallResult(name, "failed", ran, before, now.plugin_version, why)
+    if name == "claude" and st.enabled is False and now.enabled is not False:
+        return InstallResult(
+            name, "failed", ran, before, now.plugin_version, "the plugin did not stay disabled"
+        )
+    return InstallResult(name, action, ran, before, now.plugin_version)
 
 
 def install_all(names: list[str] | None = None, *, dry_run: bool = False) -> list[InstallResult]:
